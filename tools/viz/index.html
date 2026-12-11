@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>grblHAL Sim - Canli 3D Yol</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --line: #2a313c;
+    --fg: #e6edf3; --dim: #8b949e;
+    --feed: #4da3ff; --rapid: #556070;
+    --trail: #3fd07f; --tool: #ff5c5c;
+    --x: #ff6b6b; --y: #6bd96b; --z: #6b9bff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  .grp { display: flex; align-items: center; gap: 6px; }
+  button {
+    background: #21262d; color: var(--fg); border: 1px solid var(--line);
+    border-radius: 5px; padding: 4px 10px; cursor: pointer; font: inherit;
+  }
+  button:hover { background: #2d333b; }
+  label { color: var(--dim); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  #wrap { position: relative; flex: 1; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  #hud {
+    position: absolute; left: 12px; top: 12px;
+    background: rgba(22,27,34,.92); border: 1px solid var(--line);
+    border-radius: 8px; padding: 10px 12px; min-width: 210px;
+    font-variant-numeric: tabular-nums;
+  }
+  #hud .row { display: flex; justify-content: space-between; gap: 16px; }
+  #hud .k { color: var(--dim); }
+  #hud .state { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .ok { background: var(--trail); } .bad { background: var(--tool); }
+  #note {
+    position: absolute; left: 12px; bottom: 12px; right: 12px;
+    background: rgba(22,27,34,.92); border: 1px solid var(--line);
+    border-left: 3px solid #d29922; border-radius: 6px;
+    padding: 8px 10px; color: var(--dim); display: none;
+  }
+  #err { color: var(--tool); margin-top: 6px; display: none; white-space: pre-wrap; }
+  .legend { position: absolute; right: 12px; top: 12px; background: rgba(22,27,34,.92);
+            border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--dim); }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 6px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>grblHAL Sim &mdash; Canli 3D Yol</h1>
+  <div class="grp">
+    <button id="fit">Sigdir</button>
+    <button id="iso">Izo</button>
+    <button id="top">Ust</button>
+    <button id="front">On</button>
+    <button id="clear">Yolu temizle</button>
+  </div>
+  <div class="grp">
+    <label><input type="checkbox" id="showRapid" checked> Hizli hareketler</label>
+    <label><input type="checkbox" id="showTrail" checked> Gercek iz</label>
+    <label><input type="checkbox" id="follow" checked> Takip et</label>
+  </div>
+</header>
+
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="hud">
+    <div class="state"><span id="dot" class="dot bad"></span><span id="st">baglanti yok</span></div>
+    <div class="row"><span class="k">X</span><span id="px">0.000</span></div>
+    <div class="row"><span class="k">Y</span><span id="py">0.000</span></div>
+    <div class="row"><span class="k">Z</span><span id="pz">0.000</span></div>
+    <div class="row"><span class="k">Ilerleme</span><span id="fr">0</span></div>
+    <div class="row"><span class="k">Satir</span><span id="ln">0</span></div>
+    <div class="row"><span class="k">Parca</span><span id="sg">0</span></div>
+    <div id="err"></div>
+  </div>
+  <div class="legend">
+    <div><i style="background:#556070"></i>G0 hizli</div>
+    <div><i style="background:#4da3ff"></i>G1/G2/G3 kesme</div>
+    <div><i style="background:#3fd07f"></i>gercek iz (MPos)</div>
+  </div>
+  <div id="note"></div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  var segs = [];          // [x0,y0,z0,x1,y1,z1,rapid]
+  var trail = [];
+  var since = 0;
+  var dirty = true;
+
+  // --- kamera ---------------------------------------------------------------
+  var az = -0.62, el = 0.95, scale = 6, panX = 0, panY = 0;
+  var autoFitPending = true;
+  var lastFitCount = -1, lastFitTrail = -1, lastFitAt = 0;
+
+  function project(x, y, z) {
+    var ca = Math.cos(az), sa = Math.sin(az);
+    var x1 = x * ca - y * sa;
+    var y1 = x * sa + y * ca;
+    var ce = Math.cos(el), se = Math.sin(el);
+    return [x1, z * ce - y1 * se];
+  }
+
+  function toScreen(x, y, z) {
+    var p = project(x, y, z);
+    return [cv.width / 2 + (p[0] + panX) * scale,
+            cv.height / 2 - (p[1] + panY) * scale];
+  }
+
+  // --- boyutlandirma --------------------------------------------------------
+  function resize() {
+    var r = cv.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    cv.width = Math.max(1, Math.round(r.width * dpr));
+    cv.height = Math.max(1, Math.round(r.height * dpr));
+    dirty = true;
+  }
+  window.addEventListener("resize", resize);
+
+  // --- etkilesim ------------------------------------------------------------
+  var dragging = false, dragBtn = 0, lx = 0, ly = 0;
+  cv.addEventListener("mousedown", function (e) {
+    dragging = true; dragBtn = e.button; lx = e.clientX; ly = e.clientY;
+    cv.classList.add("drag"); e.preventDefault();
+  });
+  window.addEventListener("mouseup", function () { dragging = false; cv.classList.remove("drag"); });
+  window.addEventListener("mousemove", function (e) {
+    if (!dragging) return;
+    var dx = e.clientX - lx, dy = e.clientY - ly;
+    lx = e.clientX; ly = e.clientY;
+    var dpr = window.devicePixelRatio || 1;
+    // Kullanici kamerayi elle oynattiysa otomatik sigdirma onunla kavga etmesin
+    document.getElementById("follow").checked = false;
+    if (dragBtn === 0 && !e.shiftKey) {
+      az -= dx * 0.01;
+      el = Math.max(-1.55, Math.min(1.55, el + dy * 0.01));
+    } else {
+      panX += dx * dpr / scale;
+      panY -= dy * dpr / scale;
+    }
+    dirty = true;
+  });
+  cv.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  cv.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    var f = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    scale = Math.max(0.05, Math.min(400, scale * f));
+    document.getElementById("follow").checked = false;
+    dirty = true;
+  }, { passive: false });
+
+  document.getElementById("iso").onclick = function () { az = -0.62; el = 0.95; dirty = true; };
+  document.getElementById("top").onclick = function () { az = 0; el = Math.PI / 2 - 0.001; dirty = true; };
+  document.getElementById("front").onclick = function () { az = 0; el = 0; dirty = true; };
+  document.getElementById("fit").onclick = function () { fit(); };
+  document.getElementById("clear").onclick = function () {
+    fetch("/reset").then(function () {
+      segs = []; trail = []; since = 0; autoFitPending = true; dirty = true;
+      lastFitCount = -1; lastFitTrail = -1;
+    });
+  };
+  ["showRapid", "showTrail"].forEach(function (id) {
+    document.getElementById(id).onchange = function () { dirty = true; };
+  });
+
+  function fit() {
+    var pts = [];
+    for (var i = 0; i < segs.length; i++) {
+      pts.push([segs[i][0], segs[i][1], segs[i][2]], [segs[i][3], segs[i][4], segs[i][5]]);
+    }
+    for (var j = 0; j < trail.length; j++) pts.push(trail[j]);
+    if (!pts.length) { panX = panY = 0; scale = 6; dirty = true; return; }
+    var minx = 1e18, maxx = -1e18, miny = 1e18, maxy = -1e18;
+    for (var k = 0; k < pts.length; k++) {
+      var p = project(pts[k][0], pts[k][1], pts[k][2]);
+      if (p[0] < minx) minx = p[0]; if (p[0] > maxx) maxx = p[0];
+      if (p[1] < miny) miny = p[1]; if (p[1] > maxy) maxy = p[1];
+    }
+    var w = Math.max(1e-6, maxx - minx), h = Math.max(1e-6, maxy - miny);
+    scale = Math.min(cv.width / (w * 1.25), cv.height / (h * 1.25));
+    scale = Math.max(0.05, Math.min(400, scale));
+    panX = -(minx + maxx) / 2;
+    panY = -(miny + maxy) / 2;
+    dirty = true;
+  }
+
+  // --- cizim ----------------------------------------------------------------
+  function drawGrid() {
+    var step = 10, n = 10;
+    // gorunur alana gore kaba adim secimi
+    var span = Math.max(cv.width, cv.height) / scale;
+    while (span / step > 40) step *= 10;
+    n = Math.ceil(span / step / 2) + 1;
+    n = Math.min(n, 60);
+
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "#1d232c";
+    ctx.beginPath();
+    for (var i = -n; i <= n; i++) {
+      var a = toScreen(i * step, -n * step, 0), b = toScreen(i * step, n * step, 0);
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+      var c = toScreen(-n * step, i * step, 0), d = toScreen(n * step, i * step, 0);
+      ctx.moveTo(c[0], c[1]); ctx.lineTo(d[0], d[1]);
+    }
+    ctx.stroke();
+
+    var L = step * 2;
+    var o = toScreen(0, 0, 0);
+    var axes = [[[L, 0, 0], "#ff6b6b", "X"], [[0, L, 0], "#6bd96b", "Y"], [[0, 0, L], "#6b9bff", "Z"]];
+    ctx.lineWidth = 2;
+    for (var t = 0; t < axes.length; t++) {
+      var e = toScreen(axes[t][0][0], axes[t][0][1], axes[t][0][2]);
+      ctx.strokeStyle = axes[t][1];
+      ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(e[0], e[1]); ctx.stroke();
+      ctx.fillStyle = axes[t][1];
+      ctx.font = (12 * (window.devicePixelRatio || 1)) + "px system-ui";
+      ctx.fillText(axes[t][2], e[0] + 4, e[1] - 4);
+    }
+  }
+
+  function strokeSegs(rapid, color, width) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    var lastX = NaN, lastY = NaN;
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      if (!!s[6] !== rapid) continue;
+      var a = toScreen(s[0], s[1], s[2]), b = toScreen(s[3], s[4], s[5]);
+      if (a[0] !== lastX || a[1] !== lastY) ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      lastX = b[0]; lastY = b[1];
+    }
+    ctx.stroke();
+  }
+
+  function render() {
+    var dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#0e1116";
+    ctx.fillRect(0, 0, cv.width, cv.height);
+
+    drawGrid();
+
+    // Gercek iz altta ve yari saydam kalsin ki planlanan yol uzerinde okunabilsin.
+    if (document.getElementById("showTrail").checked && trail.length > 1) {
+      ctx.strokeStyle = "rgba(63,208,127,.55)";
+      ctx.lineWidth = 4 * dpr;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      var p0 = toScreen(trail[0][0], trail[0][1], trail[0][2]);
+      ctx.moveTo(p0[0], p0[1]);
+      for (var i = 1; i < trail.length; i++) {
+        var p = toScreen(trail[i][0], trail[i][1], trail[i][2]);
+        ctx.lineTo(p[0], p[1]);
+      }
+      ctx.stroke();
+      ctx.lineJoin = "miter";
+      ctx.lineCap = "butt";
+    }
+
+    if (document.getElementById("showRapid").checked) {
+      ctx.setLineDash([4 * dpr, 4 * dpr]);
+      strokeSegs(true, "#7d8899", 1.2 * dpr);
+      ctx.setLineDash([]);
+    }
+    strokeSegs(false, "#4da3ff", 1.6 * dpr);
+
+    if (cur) {
+      var t = toScreen(cur[0], cur[1], cur[2]);
+      ctx.fillStyle = "#ff5c5c";
+      ctx.beginPath(); ctx.arc(t[0], t[1], 4.5 * dpr, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "rgba(255,92,92,.35)";
+      ctx.lineWidth = 1 * dpr;
+      ctx.beginPath(); ctx.arc(t[0], t[1], 10 * dpr, 0, Math.PI * 2); ctx.stroke();
+      // zemine dik izdusum cizgisi
+      var g = toScreen(cur[0], cur[1], 0);
+      ctx.setLineDash([3 * dpr, 3 * dpr]);
+      ctx.strokeStyle = "rgba(255,92,92,.4)";
+      ctx.beginPath(); ctx.moveTo(t[0], t[1]); ctx.lineTo(g[0], g[1]); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  var cur = null;
+
+  function loop() {
+    if (dirty) { dirty = false; render(); }
+    requestAnimationFrame(loop);
+  }
+
+  // --- veri cekme -----------------------------------------------------------
+  var noteEl = document.getElementById("note");
+  var errEl = document.getElementById("err");
+
+  function poll() {
+    fetch("/state?since=" + since)
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.segments && d.segments.length) {
+          for (var i = 0; i < d.segments.length; i++) segs.push(d.segments[i]);
+          dirty = true;
+        }
+        if (typeof d.segTotal === "number") {
+          if (d.segTotal < since) { segs = []; trail = []; autoFitPending = true; }
+          since = d.segTotal;
+        }
+        if (d.trail) { trail = d.trail; dirty = true; }
+        cur = d.pos || null;
+
+        document.getElementById("st").textContent =
+          d.connected ? (d.state || "-") : "kopru bekleniyor";
+        document.getElementById("dot").className = "dot " + (d.connected ? "ok" : "bad");
+        if (d.pos) {
+          document.getElementById("px").textContent = d.pos[0].toFixed(3);
+          document.getElementById("py").textContent = d.pos[1].toFixed(3);
+          document.getElementById("pz").textContent = d.pos[2].toFixed(3);
+        }
+        document.getElementById("fr").textContent = Math.round(d.feed || 0);
+        document.getElementById("ln").textContent = d.linesSeen || 0;
+        document.getElementById("sg").textContent = segs.length;
+
+        if (d.errors && d.errors.length) {
+          errEl.style.display = "block";
+          errEl.textContent = d.errors.join("\n");
+        } else { errEl.style.display = "none"; }
+
+        var msg = "";
+        if (!d.connected) {
+          msg = "Kopruye baglanilamadi. tools\\Baslat-Gorsellestirme.bat calisiyor mu?";
+        } else if (!d.sawStatus && d.linesSeen > 0) {
+          msg = "Programiniz '?' durum sorgusu gondermiyor; planlanan yol ciziliyor ama " +
+                "canli takim konumu (yesil iz) yok. Gondericinize periyodik '?' ekleyin.";
+        } else if (d.sawStatus && d.statusAge !== null && d.statusAge > 5 && d.state === "Run") {
+          msg = "Durum raporlari 5 saniyedir gelmiyor.";
+        }
+        noteEl.style.display = msg ? "block" : "none";
+        noteEl.textContent = msg;
+
+        if (autoFitPending && (segs.length > 0 || trail.length > 4)) {
+          autoFitPending = false; lastFitCount = segs.length; lastFitAt = Date.now(); fit();
+        }
+        // Takip: yol buyudukce gorunumu periyodik olarak yeniden sigdir
+        if (document.getElementById("follow").checked) {
+          var grew = segs.length !== lastFitCount || trail.length !== lastFitTrail;
+          if (grew && Date.now() - lastFitAt > 1200) {
+            lastFitCount = segs.length; lastFitTrail = trail.length;
+            lastFitAt = Date.now();
+            fit();
+          }
+        }
+      })
+      .catch(function () {
+        document.getElementById("st").textContent = "sunucu yok";
+        document.getElementById("dot").className = "dot bad";
+      });
+  }
+
+  resize();
+  loop();
+  poll();
+  setInterval(poll, 150);
+})();
+</script>
+</body>
+</html>

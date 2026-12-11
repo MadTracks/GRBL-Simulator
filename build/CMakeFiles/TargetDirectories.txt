@@ -1,0 +1,4 @@
+C:/Users/Gaming/Desktop/Simulator/build/CMakeFiles/grblHAL_sim.dir
+C:/Users/Gaming/Desktop/Simulator/build/CMakeFiles/grblHAL_validator.dir
+C:/Users/Gaming/Desktop/Simulator/build/CMakeFiles/edit_cache.dir
+C:/Users/Gaming/Desktop/Simulator/build/CMakeFiles/rebuild_cache.dir
