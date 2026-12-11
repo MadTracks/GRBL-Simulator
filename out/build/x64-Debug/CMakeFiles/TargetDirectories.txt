@@ -1,4 +1,0 @@
-C:/Users/MadTracks/Desktop/Work/BUYUKSOY/GRBL-PLOTTER/GRBL-Plotter-YENI/Simulator/out/build/x64-Debug/CMakeFiles/grblHAL_sim.dir
-C:/Users/MadTracks/Desktop/Work/BUYUKSOY/GRBL-PLOTTER/GRBL-Plotter-YENI/Simulator/out/build/x64-Debug/CMakeFiles/grblHAL_validator.dir
-C:/Users/MadTracks/Desktop/Work/BUYUKSOY/GRBL-PLOTTER/GRBL-Plotter-YENI/Simulator/out/build/x64-Debug/CMakeFiles/edit_cache.dir
-C:/Users/MadTracks/Desktop/Work/BUYUKSOY/GRBL-PLOTTER/GRBL-Plotter-YENI/Simulator/out/build/x64-Debug/CMakeFiles/rebuild_cache.dir

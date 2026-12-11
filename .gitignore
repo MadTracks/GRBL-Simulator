@@ -4,3 +4,8 @@ obj/
 *.user
 *.suo
 node_modules/
+build/
+out/
+*.obj
+*.exe
+EEPROM.DAT

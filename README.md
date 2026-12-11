@@ -1,3 +1,6 @@
+> This project is derived from [grblHAL/Simulator](https://github.com/grblHAL/Simulator) (GPL v3, see COPYING).
+> It has been modified for use with GRBL-Plotter: `viz/`, `tools/`, `Baslat-*.bat`, `OPTIMIZATION_PLAN.md`.
+
 # grblHAL SIM 
 
 ## What can you do with grblHAL Sim? 
