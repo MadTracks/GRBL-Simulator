@@ -1,0 +1,19 @@
+{
+  "_not": "Zund'e ozgu TUM degerler tahmindir. Makine modeli / protokol kaydi netlesince buradan duzeltin.",
+  "scale": 40.0,
+  "bounds": [0.0, 0.0, 300.0, 300.0],
+  "start_mpos": [0.0, 0.0, 5.0],
+  "home_mpos": [0.0, 0.0, 5.0],
+  "z_down_max": 0.0,
+  "pen_mode": "z",
+  "rapid_speed_mm_s": 50.0,
+  "max_speed_mm_s": 50.0,
+  "settle_ms": 300,
+  "init_cmds": ["IN;", "SP1;"],
+  "end_cmds": ["PU;"],
+  "abort_cmds": ["PU;"],
+  "speed_cmd": "",
+  "eol": "\n",
+  "baud": 9600,
+  "flow": "rtscts"
+}
