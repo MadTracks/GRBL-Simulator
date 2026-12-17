@@ -46,6 +46,7 @@ DEFAULT_CFG = {
     "rapid_speed_mm_s": 100.0,      # G0 tahmini hizi (yalnizca Run/Idle tahmini icin)
     "max_speed_mm_s": 100.0,        # F ustu sinir (tahmin ve speed_cmd icin)
     "settle_ms": 300,               # hareket bittikten sonra Idle demeden once bekleme
+    "oa_poll_s": 1.5,               # Idle iken Zund'den OA; ile gercek konum okuma araligi (0 = kapali)
     "arc_tolerance_mm": 0.02,       # yay -> dogru parcasi sapmasi
     "max_queue": 40,                # Zund'e giden bekleyen komut siniri (geri basinc)
     "max_cmd_chars": 100,           # tek PU/PD komutunun azami uzunlugu
@@ -53,6 +54,8 @@ DEFAULT_CFG = {
     "init_cmds": ["IN;", "SP1;"],   # baglantida bir kez gonderilir
     "end_cmds": ["PU;"],            # M2/M30'da gonderilir
     "abort_cmds": ["PU;"],          # soft-reset (0x18) / jog iptalinde gonderilir
+    "vacuum_on_cmds": ["VC1;"],     # M8 (vakum ac) geldiginde gonderilir
+    "vacuum_off_cmds": ["VC0;"],    # M9 (vakum kapat) / is bitisi / reset'te gonderilir
     "speed_cmd": "",                # ornek "VS{speed};" ({speed} mm/s). Bos = gonderilmez
     "grbl_banner": "Grbl 1.1f ['$' for help]",
     "baud": 9600,
@@ -62,7 +65,7 @@ DEFAULT_CFG = {
 REALTIME = {0x3F: "status", 0x21: "hold", 0x7E: "resume", 0x18: "reset", 0x85: "jogcancel"}
 WORD = re.compile(r"([A-Z])([-+]?(?:\d+\.?\d*|\.\d+))")
 IGNORED_G = {17, 94, 40, 49, 61, 64, 80, 28, 30, 43, 93, 98, 99, 50, 51}
-IGNORED_M = {0, 1, 6, 7, 8, 9, 48, 49, 56}
+IGNORED_M = {0, 1, 6, 7, 48, 49, 56}
 
 
 class GErr(Exception):
@@ -99,6 +102,8 @@ class NullBackend(object):
     live = False
 
     def write(self, text): pass
+    def read_line(self, timeout=0.0): return None
+    def clear_rx(self): pass
     def close(self): pass
 
 
@@ -112,6 +117,9 @@ class SerialBackend(object):
             port=port, baudrate=baud, bytesize=8, parity="N", stopbits=1, timeout=0.2,
             write_timeout=10, rtscts=(flow == "rtscts"), xonxoff=(flow == "xonxoff"))
         self._stop = False
+        self._rx_buf = bytearray()
+        self._rx_q = queue.Queue()
+        self.quiet_rx = False
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -122,7 +130,28 @@ class SerialBackend(object):
                 self.logger.log("ZUND-ERR", "okuma hatasi: %s" % e)
                 return
             if data:
-                self.logger.log("ZUND<-", repr(data))
+                if not self.quiet_rx:
+                    self.logger.log("ZUND<-", repr(data))
+                for b in data:
+                    if b in (10, 13):
+                        if self._rx_buf:
+                            self._rx_q.put(self._rx_buf.decode("ascii", "ignore"))
+                            self._rx_buf = bytearray()
+                    else:
+                        self._rx_buf.append(b)
+
+    def clear_rx(self):
+        try:
+            while True:
+                self._rx_q.get_nowait()
+        except queue.Empty:
+            pass
+
+    def read_line(self, timeout=0.4):
+        try:
+            return self._rx_q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def write(self, text):
         self.ser.write(text.encode("ascii"))
@@ -144,6 +173,9 @@ class TcpBackend(object):
         self.sock = socket.create_connection((host, int(port)), timeout=5)
         self.sock.settimeout(0.2)
         self._stop = False
+        self._rx_buf = bytearray()
+        self._rx_q = queue.Queue()
+        self.quiet_rx = False
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -153,12 +185,33 @@ class TcpBackend(object):
                 if not data:
                     self.logger.log("ZUND-ERR", "Zund baglantiyi kapatti")
                     return
-                self.logger.log("ZUND<-", repr(data))
+                if not self.quiet_rx:
+                    self.logger.log("ZUND<-", repr(data))
+                for b in data:
+                    if b in (10, 13):
+                        if self._rx_buf:
+                            self._rx_q.put(self._rx_buf.decode("ascii", "ignore"))
+                            self._rx_buf = bytearray()
+                    else:
+                        self._rx_buf.append(b)
             except socket.timeout:
                 continue
             except Exception as e:
                 self.logger.log("ZUND-ERR", "okuma hatasi: %s" % e)
                 return
+
+    def clear_rx(self):
+        try:
+            while True:
+                self._rx_q.get_nowait()
+        except queue.Empty:
+            pass
+
+    def read_line(self, timeout=0.4):
+        try:
+            return self._rx_q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def write(self, text):
         self.sock.sendall(text.encode("ascii"))
@@ -242,6 +295,8 @@ class Bridge(object):
         self.out_q = queue.Queue()
         self.alive = True
         self.backend_error = False
+        self.last_oa_time = 0.0
+        self.zund_origin = None  # (oa_x - oc_x, oa_y - oc_y) HP-GL birimi cinsinden Zund P0 ofseti
         threading.Thread(target=self._writer, daemon=True).start()
         self.reset_state(first=True)
 
@@ -258,7 +313,9 @@ class Bridge(object):
         self.inch = False
         self.feed = 0.0
         self.spindle = False
+        self.vacuum = False
         self.pen_down = False
+        self.tool_engaged = True
         self.state = "Idle"          # Idle | Hold | Alarm
         self.busy_until = 0.0
         self.pts = []
@@ -313,6 +370,10 @@ class Bridge(object):
         self.pts = []
 
     def emit_point(self, mx, my, down):
+        if down and not self.tool_engaged:
+            self.flush()
+            self.put("SP1;")
+            self.tool_engaged = True
         pt = (int(round(mx * self.scale)), int(round(my * self.scale)))
         if pt == self.last_pt and down == self.hp_pen:
             return
@@ -327,6 +388,9 @@ class Bridge(object):
         if down == self.hp_pen:
             return
         self.flush()
+        if down and not self.tool_engaged:
+            self.put("SP1;")
+            self.tool_engaged = True
         self.put("PD;" if down else "PU;")
         self.hp_pen = down
 
@@ -334,6 +398,58 @@ class Bridge(object):
         if self.cfg["pen_mode"] == "z":
             self.pen_down = wz <= self.cfg["z_down_max"]
             self.emit_pen(self.pen_down)
+
+    def _query_xy(self, cmd, timeout=0.45):
+        self.backend.clear_rx()
+        self.backend.write(cmd + self.cfg["eol"])
+        line = self.backend.read_line(timeout=timeout)
+        if not line:
+            return None
+        m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*,\s*(\d+)", line)
+        if not m:
+            return None
+        return (float(m.group(1)), float(m.group(2)))
+
+    def sync_position_from_zund(self, timeout=0.45, log_sync=False):
+        """Zund'den OA; (fiziksel) ve OC; (HP-GL) okuyup P0 ofsetini duserek self.mpos'u senkronlar."""
+        if not getattr(self.backend, "live", False) or self.backend_error:
+            return False
+        if self.busy():
+            return False
+        self.last_oa_time = time.time()
+        prev_quiet = getattr(self.backend, "quiet_rx", False)
+        try:
+            self.backend.quiet_rx = not log_sync
+            if self.zund_origin is None:
+                oa = self._query_xy("OA;", timeout=timeout)
+                oc = self._query_xy("OC;", timeout=timeout)
+                if not oa or not oc:
+                    return False
+                self.zund_origin = (oa[0] - oc[0], oa[1] - oc[1])
+                ux, uy = oc[0], oc[1]
+                self.log.log("BRIDGE", "Zund P0 ofseti tespit edildi: dX=%.2f dY=%.2f mm" % (
+                    self.zund_origin[0] / self.scale, self.zund_origin[1] / self.scale))
+            else:
+                oa = self._query_xy("OA;", timeout=timeout)
+                if not oa:
+                    return False
+                ux = oa[0] - self.zund_origin[0]
+                uy = oa[1] - self.zund_origin[1]
+
+            nx = ux / self.scale
+            ny = uy / self.scale
+            changed = (abs(nx - self.mpos[0]) > 0.05) or (abs(ny - self.mpos[1]) > 0.05)
+            self.mpos[0] = nx
+            self.mpos[1] = ny
+            self.last_pt = (int(round(ux)), int(round(uy)))
+            if log_sync or changed:
+                self.log.log("BRIDGE", "Konum senkron -> MPos X=%.2f Y=%.2f mm" % (nx, ny))
+            return True
+        except Exception as e:
+            self.log.log("BRIDGE", "OA/OC okunamadi: %s" % e)
+            return False
+        finally:
+            self.backend.quiet_rx = prev_quiet
 
     # ---- durum raporu
     def busy(self):
@@ -492,10 +608,29 @@ class Bridge(object):
                 if self.cfg["pen_mode"] == "m3":
                     self.pen_down = False
                     self.emit_pen(False)
+            elif m == 8:
+                self.flush()
+                self.vacuum = True
+                for c in self.cfg.get("vacuum_on_cmds", []):
+                    if c:
+                        self.put(c)
+            elif m == 9:
+                self.flush()
+                self.vacuum = False
+                for c in self.cfg.get("vacuum_off_cmds", []):
+                    if c:
+                        self.put(c)
             elif m in (2, 30):
                 self.flush()
+                if self.vacuum:
+                    for c in self.cfg.get("vacuum_off_cmds", []):
+                        if c:
+                            self.put(c)
+                    self.vacuum = False
                 for c in self.cfg["end_cmds"]:
                     self.put(c)
+                    if c.strip().upper().startswith("SP0"):
+                        self.tool_engaged = False
                 self.hp_pen = False
                 self.last_pt = None
                 self.pen_down = False
@@ -559,9 +694,9 @@ class Bridge(object):
                  "$130=%.3f" % (b[2] - b[0]), "$131=%.3f" % (b[3] - b[1]), "$132=50.000"]
             return s + ["ok"]
         if u == "$G":
-            return ["[GC:G%d G%d G17 G%d G%d G94 M%d M9 T0 F%d S0]" % (
+            return ["[GC:G%d G%d G17 G%d G%d G94 M%d M%d T0 F%d S0]" % (
                 self.motion, self.cur_sys, 20 if self.inch else 21, 91 if self.rel else 90,
-                3 if self.spindle else 5, int(self.feed)), "ok"]
+                3 if self.spindle else 5, 8 if self.vacuum else 9, int(self.feed)), "ok"]
         if u == "$#":
             out = ["[G%d:%.3f,%.3f,%.3f]" % (k, v[0], v[1], v[2]) for k, v in sorted(self.sys.items())]
             out += ["[G28:0.000,0.000,0.000]", "[G30:0.000,0.000,0.000]",
@@ -570,10 +705,12 @@ class Bridge(object):
             return out
         if u == "$X":
             self.state = "Idle"
+            self.sync_position_from_zund(log_sync=True)
             return ["[MSG:Caution: Unlocked]", "ok"]
         if u == "$H":
-            self.mpos = list(self.cfg["home_mpos"])
-            self.log.log("BRIDGE", "$H: makineye home GONDERILMEZ, konum %s varsayildi" % self.mpos)
+            if not self.sync_position_from_zund(log_sync=True):
+                self.mpos = list(self.cfg["home_mpos"])
+                self.log.log("BRIDGE", "$H: OA; alinamadi, konum %s varsayildi" % self.mpos)
             return ["ok"]
         if u in ("$C", "$#"):
             return ["ok"]
@@ -631,6 +768,11 @@ class Bridge(object):
             self.drain_queue()
             self.pts = []
             if kind == "reset":
+                if self.vacuum:
+                    for c in self.cfg.get("vacuum_off_cmds", []):
+                        if c:
+                            self.put(c)
+                    self.vacuum = False
                 for c in self.cfg["abort_cmds"]:
                     self.put(c)
                 self.hp_pen = False
@@ -654,8 +796,10 @@ class Bridge(object):
     # ---- ana dongu
     def serve(self, front):
         self.front = front
+        self.sync_position_from_zund(log_sync=True)
         front.send("\r\n" + self.cfg["grbl_banner"] + "\r\n")
         self.log.log("BRIDGE", "GRBL-Plotter baglandi")
+        oa_interval = float(self.cfg.get("oa_poll_s", 1.5))
         while True:
             data = front.recv()
             if data is None:
@@ -680,6 +824,8 @@ class Bridge(object):
                 n += 1
             if not self.lines:
                 self.flush()
+                if oa_interval > 0 and not self.busy() and (time.time() - self.last_oa_time) >= oa_interval:
+                    self.sync_position_from_zund(log_sync=False)
 
 
 def load_cfg(path, args):
@@ -757,6 +903,8 @@ def main():
                 bridge.put(c)
         if cfg.get("speed_cmd"):
             bridge.put(cfg["speed_cmd"].format(speed=cfg["max_speed_mm_s"]))
+        bridge.out_q.join()
+        bridge.sync_position_from_zund(log_sync=True)
     else:
         logger.log("BRIDGE", "KURU CALISTIRMA: Zund'e hicbir sey gonderilmiyor. HP-GL dosyasi: %s" % logger.hpgl_path)
 
