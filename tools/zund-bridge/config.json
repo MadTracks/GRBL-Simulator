@@ -1,7 +1,7 @@
 {
   "_not": "Zund'e ozgu TUM degerler tahmindir. Makine modeli / protokol kaydi netlesince buradan duzeltin.",
   "scale": 100.0,
-  "bounds": [0.0, 0.0, 1300.0, 1600.0],
+  "bounds": [0.0, 0.0, 1600.0, 1300.0],
   "start_mpos": [0.0, 0.0, 5.0],
   "home_mpos": [0.0, 0.0, 5.0],
   "z_down_max": 0.0,
