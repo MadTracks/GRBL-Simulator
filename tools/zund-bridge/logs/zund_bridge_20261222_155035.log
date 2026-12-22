@@ -1,0 +1,5 @@
+15:50:35.504 BRIDGE    KURU TEST: Makineye komut gonderilmiyor (127.0.0.1:18100)
+15:50:35.504 BRIDGE    GRBL-Plotter bekleniyor -> 127.0.0.1:18100
+15:50:35.510 BRIDGE    GRBL-Plotter baglandi
+15:50:35.661 BRIDGE    GRBL-Plotter baglantisi koptu
+15:50:35.662 BRIDGE    Kopru durduruldu

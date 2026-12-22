@@ -76,25 +76,49 @@ class GErr(Exception):
 
 # ----------------------------------------------------------------- loglama
 class Logger(object):
-    def __init__(self, outdir):
+    def __init__(self, outdir, on_log=None):
         os.makedirs(outdir, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.logf = open(os.path.join(outdir, "zund_bridge_%s.log" % stamp), "a", encoding="utf-8")
         self.hpglf = open(os.path.join(outdir, "zund_bridge_%s.hpgl" % stamp), "a", encoding="ascii")
         self.lock = threading.Lock()
         self.hpgl_path = self.hpglf.name
+        self.on_log = on_log
 
     def log(self, tag, msg):
         line = "%s %-9s %s" % (datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3], tag, msg)
         with self.lock:
-            print(line)
-            self.logf.write(line + "\n")
-            self.logf.flush()
+            if sys.stdout is not None:
+                try:
+                    print(line)
+                except Exception:
+                    pass
+            try:
+                self.logf.write(line + "\n")
+                self.logf.flush()
+            except Exception:
+                pass
+        if self.on_log is not None:
+            try:
+                self.on_log(line)
+            except Exception:
+                pass
 
     def hpgl(self, cmd):
         with self.lock:
-            self.hpglf.write(cmd + "\n")
-            self.hpglf.flush()
+            try:
+                self.hpglf.write(cmd + "\n")
+                self.hpglf.flush()
+            except Exception:
+                pass
+
+    def close(self):
+        with self.lock:
+            for fh in (self.logf, self.hpglf):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------- Zund arka yuzu
@@ -231,11 +255,21 @@ class TcpFront(object):
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind((host, port))
         self.srv.listen(1)
+        self.srv.settimeout(0.25)
         self.conn = None
 
-    def accept(self):
-        self.conn, _ = self.srv.accept()
-        self.conn.settimeout(0.01)
+    def accept(self, stop_event=None):
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            try:
+                self.conn, _ = self.srv.accept()
+                self.conn.settimeout(0.01)
+                return True
+            except socket.timeout:
+                continue
+            except OSError:
+                return False
 
     def recv(self):
         try:
@@ -248,13 +282,23 @@ class TcpFront(object):
 
     def send(self, text):
         try:
-            self.conn.sendall(text.encode("ascii", "replace"))
+            if self.conn is not None:
+                self.conn.sendall(text.encode("ascii", "replace"))
         except OSError:
             pass
 
     def drop(self):
         try:
-            self.conn.close()
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+        self.conn = None
+
+    def close(self):
+        self.drop()
+        try:
+            self.srv.close()
         except Exception:
             pass
 
@@ -297,6 +341,7 @@ class Bridge(object):
         self.backend_error = False
         self.last_oa_time = 0.0
         self.zund_origin = None  # (oa_x - oc_x, oa_y - oc_y) HP-GL birimi cinsinden Zund P0 ofseti
+        self.client_connected = False
         threading.Thread(target=self._writer, daemon=True).start()
         self.reset_state(first=True)
 
@@ -622,6 +667,10 @@ class Bridge(object):
                         self.put(c)
             elif m in (2, 30):
                 self.flush()
+                # Son kesim noktasinda koordinatli PU gondererek Zund'un bicagi kesin kaldirmasini sagla
+                end_x = int(round(self.mpos[0] * self.scale))
+                end_y = int(round(self.mpos[1] * self.scale))
+                self.put("PU%d,%d;" % (end_x, end_y))
                 if self.vacuum:
                     for c in self.cfg.get("vacuum_off_cmds", []):
                         if c:
@@ -629,7 +678,7 @@ class Bridge(object):
                     self.vacuum = False
                 for c in self.cfg["end_cmds"]:
                     self.put(c)
-                    if c.strip().upper().startswith("SP0"):
+                    if c.strip().upper().replace(" ", "").startswith("SP0"):
                         self.tool_engaged = False
                 self.hp_pen = False
                 self.last_pt = None
@@ -794,38 +843,42 @@ class Bridge(object):
             pass
 
     # ---- ana dongu
-    def serve(self, front):
+    def serve(self, front, stop_event=None):
         self.front = front
-        self.sync_position_from_zund(log_sync=True)
-        front.send("\r\n" + self.cfg["grbl_banner"] + "\r\n")
-        self.log.log("BRIDGE", "GRBL-Plotter baglandi")
-        oa_interval = float(self.cfg.get("oa_poll_s", 1.5))
-        while True:
-            data = front.recv()
-            if data is None:
-                self.log.log("BRIDGE", "GRBL-Plotter baglantisi koptu")
-                self.lines.clear()
-                self.flush()
-                return
-            for b in data:
-                if b in REALTIME:
-                    self.realtime(REALTIME[b])
-                elif b >= 0x80:
-                    pass
-                elif b in (10, 13):
-                    if self.buf:
-                        self.lines.append(self.buf.decode("ascii", "ignore"))
-                        self.buf = bytearray()
-                else:
-                    self.buf.append(b)
-            n = 0
-            while self.lines and self.state != "Hold" and self.out_q.qsize() < self.cfg["max_queue"] and n < 20:
-                self.handle_line(self.lines.popleft())
-                n += 1
-            if not self.lines:
-                self.flush()
-                if oa_interval > 0 and not self.busy() and (time.time() - self.last_oa_time) >= oa_interval:
-                    self.sync_position_from_zund(log_sync=False)
+        self.client_connected = True
+        try:
+            self.sync_position_from_zund(log_sync=True)
+            front.send("\r\n" + self.cfg["grbl_banner"] + "\r\n")
+            self.log.log("BRIDGE", "GRBL-Plotter baglandi")
+            oa_interval = float(self.cfg.get("oa_poll_s", 1.5))
+            while stop_event is None or not stop_event.is_set():
+                data = front.recv()
+                if data is None:
+                    self.log.log("BRIDGE", "GRBL-Plotter baglantisi koptu")
+                    self.lines.clear()
+                    self.flush()
+                    return
+                for b in data:
+                    if b in REALTIME:
+                        self.realtime(REALTIME[b])
+                    elif b >= 0x80:
+                        pass
+                    elif b in (10, 13):
+                        if self.buf:
+                            self.lines.append(self.buf.decode("ascii", "ignore"))
+                            self.buf = bytearray()
+                    else:
+                        self.buf.append(b)
+                n = 0
+                while self.lines and self.state != "Hold" and self.out_q.qsize() < self.cfg["max_queue"] and n < 20:
+                    self.handle_line(self.lines.popleft())
+                    n += 1
+                if not self.lines:
+                    self.flush()
+                    if oa_interval > 0 and not self.busy() and (time.time() - self.last_oa_time) >= oa_interval:
+                        self.sync_position_from_zund(log_sync=False)
+        finally:
+            self.client_connected = False
 
 
 def load_cfg(path, args):
