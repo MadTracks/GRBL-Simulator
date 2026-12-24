@@ -1,8 +1,0 @@
-16:03:31.876 BRIDGE    Zund seri port acildi: COM3 (9600 baud, rtscts)
-16:03:31.877 ZUND->    IN;
-16:03:31.878 ZUND->    SP1;
-16:03:32.078 ZUND<-    b'+57925 ,+42121 ,0\r'
-16:03:32.281 ZUND<-    b'  57925.00000,  42121.00000,0\r'
-16:03:32.282 BRIDGE    Zund P0 ofseti tespit edildi: dX=0.00 dY=0.00 mm
-16:03:32.282 BRIDGE    Konum senkron -> MPos X=579.25 Y=421.21 mm
-16:03:32.282 BRIDGE    GRBL-Plotter bekleniyor -> 127.0.0.1:8100
