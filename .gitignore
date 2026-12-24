@@ -9,3 +9,8 @@ out/
 *.obj
 *.exe
 EEPROM.DAT
+__pycache__/
+*.pyc
+*.pyo
+tools/zund-bridge/logs/
+tools/zund-bridge/dist/logs/

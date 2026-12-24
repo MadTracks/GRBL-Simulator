@@ -41,6 +41,7 @@ DEFAULT_CFG = {
     "bounds": [0.0, 0.0, 500.0, 500.0],   # makine koordinati xmin,ymin,xmax,ymax (mm) - ZUND'E GORE AYARLAYIN
     "start_mpos": [0.0, 0.0, 5.0],  # acilista varsayilan konum (mm)
     "home_mpos": [0.0, 0.0, 5.0],   # $H sonrasi konum
+    "park_mpos": [1400.0, None, None],  # G30 (PARK) geldiginde gidilecek makine konumu (None = eksen degismez)
     "z_down_max": 0.0,              # is Z <= bu deger ise kalem/bicak ASAGI
     "pen_mode": "z",                # "z" = Z ekseninden, "m3" = M3/M4 asagi, M5 yukari
     "rapid_speed_mm_s": 100.0,      # G0 tahmini hizi (yalnizca Run/Idle tahmini icin)
@@ -603,6 +604,7 @@ class Bridge(object):
                 vals[l] = v
         rel = self.rel
         g53 = False
+        park_cmd = False
         offset_cmd = None
         motion = self.motion
         for g in gs:
@@ -611,6 +613,8 @@ class Bridge(object):
                 motion = gi
             elif g == 4:
                 pass
+            elif g == 30:
+                park_cmd = True
             elif g == 10:
                 offset_cmd = "G10"
             elif g == 92:
@@ -705,6 +709,24 @@ class Bridge(object):
             for a in axes:
                 i = "XYZ".index(a)
                 self.g92[i] = self.mpos[i] - self.sys[self.cur_sys][i] - vals[a] * f
+            return
+        if park_cmd:
+            self.flush()
+            self.pen_down = False
+            self.emit_pen(False)
+            park = self.cfg.get("park_mpos", [1400.0, None, None])
+            tgt = list(self.mpos)
+            if isinstance(park, (list, tuple)):
+                if len(park) > 0 and park[0] is not None:
+                    tgt[0] = float(park[0])
+                if len(park) > 1 and park[1] is not None:
+                    tgt[1] = float(park[1])
+            b = self.bounds
+            tgt[0] = max(b[0], min(b[2], tgt[0]))
+            tgt[1] = max(b[1], min(b[3], tgt[1]))
+            self.log.log("BRIDGE", "G30 (PARK) -> X=%.1f Y=%.1f" % (tgt[0], tgt[1]))
+            self.do_move(tgt, None, True, False)
+            self.flush()
             return
         if not axes:
             return
