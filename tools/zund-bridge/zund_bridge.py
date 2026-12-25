@@ -41,10 +41,17 @@ DEFAULT_CFG = {
     "bounds": [0.0, 0.0, 500.0, 500.0],   # makine koordinati xmin,ymin,xmax,ymax (mm) - ZUND'E GORE AYARLAYIN
     "start_mpos": [0.0, 0.0, 5.0],  # acilista varsayilan konum (mm)
     "home_mpos": [0.0, 0.0, 5.0],   # $H sonrasi konum
-    "park_mpos": [1400.0, None, None],  # G30 (PARK) geldiginde gidilecek makine konumu (None = eksen degismez)
+    "park_mpos": [1400.0, None, None],  # park_cmd bossa G30'da gidilecek konum (None = eksen degismez)
+    "park_cmd": "PK;",              # G30 / is bitiminde Zund yerel park komutu (bos = park_mpos'a PU ile git)
+    "park_on_end": True,            # M2/M30 geldiginde G30 gelmediyse de park_cmd gonder
     "z_down_max": 0.0,              # is Z <= bu deger ise kalem/bicak ASAGI
     "pen_mode": "z",                # "z" = Z ekseninden, "m3" = M3/M4 asagi, M5 yukari
     "rapid_speed_mm_s": 100.0,      # G0 tahmini hizi (yalnizca Run/Idle tahmini icin)
+    "jog_speed_mm_s": 150.0,        # Jog sirasinda Zund PU tahmini hizi (kuru kip icin)
+    "max_jog_lead_s": 0.11,         # Kuru kip jog tampon siniri (sn)
+    "jog_flush_cmd": "OA;",         # Canli kipte her jog PU arkasina gonderilen anlik yurutme/senkron komutu
+    "jog_max_step_mm": 10.0,        # Normal jog kapali dongu tek adim tavan mesafesi (mm)
+    "jog_boost_max_step_mm": 35.0,  # Shift (hizli) jog kapali dongu tek adim tavan mesafesi (mm)
     "max_speed_mm_s": 100.0,        # F ustu sinir (tahmin ve speed_cmd icin)
     "settle_ms": 300,               # hareket bittikten sonra Idle demeden once bekleme
     "oa_poll_s": 1.5,               # Idle iken Zund'den OA; ile gercek konum okuma araligi (0 = kapali)
@@ -54,7 +61,8 @@ DEFAULT_CFG = {
     "eol": "\n",                    # her HP-GL komutundan sonra eklenen son
     "init_cmds": ["IN;", "SP1;"],   # baglantida bir kez gonderilir
     "end_cmds": ["PU;"],            # M2/M30'da gonderilir
-    "abort_cmds": ["PU;"],          # soft-reset (0x18) / jog iptalinde gonderilir
+    "abort_cmds": ["PU;"],          # soft-reset (0x18) sirasinda gonderilir
+    "jog_cancel_cmds": [],          # 0x85 jog iptalinde gonderilecek ek komutlar (bos = sadece kuyruk temizle)
     "vacuum_on_cmds": ["VC1;"],     # M8 (vakum ac) geldiginde gonderilir
     "vacuum_off_cmds": ["VC0;"],    # M9 (vakum kapat) / is bitisi / reset'te gonderilir
     "speed_cmd": "",                # ornek "VS{speed};" ({speed} mm/s). Bos = gonderilmez
@@ -139,7 +147,7 @@ class SerialBackend(object):
         import serial  # pip install pyserial
         self.logger = logger
         self.ser = serial.Serial(
-            port=port, baudrate=baud, bytesize=8, parity="N", stopbits=1, timeout=0.2,
+            port=port, baudrate=baud, bytesize=8, parity="N", stopbits=1, timeout=0.02,
             write_timeout=10, rtscts=(flow == "rtscts"), xonxoff=(flow == "xonxoff"))
         self._stop = False
         self._rx_buf = bytearray()
@@ -150,7 +158,8 @@ class SerialBackend(object):
     def _reader(self):
         while not self._stop:
             try:
-                data = self.ser.read(256)
+                waiting = self.ser.in_waiting
+                data = self.ser.read(waiting if waiting > 0 else 1)
             except Exception as e:
                 self.logger.log("ZUND-ERR", "okuma hatasi: %s" % e)
                 return
@@ -265,6 +274,10 @@ class TcpFront(object):
                 return False
             try:
                 self.conn, _ = self.srv.accept()
+                try:
+                    self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 self.conn.settimeout(0.01)
                 return True
             except socket.timeout:
@@ -362,8 +375,20 @@ class Bridge(object):
         self.vacuum = False
         self.pen_down = False
         self.tool_engaged = True
+        self.parked = False
         self.state = "Idle"          # Idle | Hold | Alarm
         self.busy_until = 0.0
+        self.jog_eta = 0.0
+        self.last_jog_time = 0.0
+        self.jog_sync_at = 0.0
+        self.jog_in_flight = False
+        self.jog_sent_at = 0.0
+        self.jog_reply_timeout = 1.2
+        self.jog_pending = None      # [dx, dy, max_step_mm]
+        self.rapid_flush_at = 0.0
+        self.rapid_in_flight = False
+        self.rapid_sent_at = 0.0
+        self.rapid_reply_timeout = 2.0
         self.pts = []
         self.pts_down = False
         self.hp_pen = False
@@ -445,16 +470,103 @@ class Bridge(object):
             self.pen_down = wz <= self.cfg["z_down_max"]
             self.emit_pen(self.pen_down)
 
-    def _query_xy(self, cmd, timeout=0.45):
-        self.backend.clear_rx()
-        self.backend.write(cmd + self.cfg["eol"])
-        line = self.backend.read_line(timeout=timeout)
+    def _parse_xy_line(self, line):
         if not line:
             return None
         m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*,\s*(\d+)", line)
         if not m:
             return None
         return (float(m.group(1)), float(m.group(2)))
+
+    def _query_xy(self, cmd, timeout=0.45):
+        self.backend.clear_rx()
+        self.backend.write(cmd + self.cfg["eol"])
+        line = self.backend.read_line(timeout=timeout)
+        return self._parse_xy_line(line)
+
+    def _dispatch_live_jog(self, nx, ny):
+        """Canli Zund'de PU hareketini arkasindan OA; ile atomik olarak aninda yurutmeye zorlar (kapali dongu)."""
+        now = time.time()
+        x0, y0, x1, y1 = self.bounds
+        nx = max(x0, min(x1, nx))
+        ny = max(y0, min(y1, ny))
+        dist = math.hypot(nx - self.mpos[0], ny - self.mpos[1])
+        if dist < 1e-4:
+            return
+        self.flush()
+        ux = int(round(nx * self.scale))
+        uy = int(round(ny * self.scale))
+        self.last_pt = (ux, uy)
+        self.hp_pen = False
+        self.parked = False
+        self.mpos[0], self.mpos[1] = nx, ny
+        flush_cmd = (self.cfg.get("jog_flush_cmd") or "").strip()
+        jog_spd = float(self.cfg.get("jog_speed_mm_s", self.cfg["rapid_speed_mm_s"]))
+        jog_spd = max(min(jog_spd, self.cfg["max_speed_mm_s"]), 1.0)
+        self.last_jog_time = now
+        self.last_oa_time = now
+        self.jog_sync_at = 0.0
+        self.busy_until = max(self.busy_until, now + max(0.05, dist / jog_spd))
+        if flush_cmd:
+            self.backend.clear_rx()
+            self.put("PU%d,%d;%s" % (ux, uy, flush_cmd))
+            self.jog_in_flight = True
+            self.jog_sent_at = now
+            self.jog_reply_timeout = max(1.2, dist / 60.0 + 0.8)
+        else:
+            self.put("PU%d,%d;" % (ux, uy))
+
+    def _poll_jog_loop(self):
+        """Canli kapali-dongu jog veya tekil G0 (kamera hizalama) OA; yanitini non-blocking okur."""
+        if self.rapid_in_flight:
+            line = self.backend.read_line(timeout=0.0)
+            if line is not None:
+                xy = self._parse_xy_line(line)
+                if xy is not None and self.zund_origin is not None:
+                    ux = xy[0] - self.zund_origin[0]
+                    uy = xy[1] - self.zund_origin[1]
+                    self.mpos[0] = ux / self.scale
+                    self.mpos[1] = uy / self.scale
+                    self.last_pt = (int(round(ux)), int(round(uy)))
+                self.rapid_in_flight = False
+                self.busy_until = 0.0
+                self.last_oa_time = time.time()
+            elif (time.time() - self.rapid_sent_at) > self.rapid_reply_timeout:
+                self.log.log("BRIDGE", "G0 OA; yanit zaman asimi, Idle'a gecildi")
+                self.rapid_in_flight = False
+                self.busy_until = 0.0
+        if self.jog_in_flight:
+            line = self.backend.read_line(timeout=0.0)
+            if line is not None:
+                xy = self._parse_xy_line(line)
+                if xy is not None and self.zund_origin is not None:
+                    ux = xy[0] - self.zund_origin[0]
+                    uy = xy[1] - self.zund_origin[1]
+                    self.mpos[0] = ux / self.scale
+                    self.mpos[1] = uy / self.scale
+                    self.last_pt = (int(round(ux)), int(round(uy)))
+                self.jog_in_flight = False
+                self.busy_until = 0.0
+                self.last_oa_time = time.time()
+            elif (time.time() - self.jog_sent_at) > self.jog_reply_timeout:
+                self.log.log("BRIDGE", "Jog OA; yanit zaman asimi, dongu serbest birakildi")
+                self.jog_in_flight = False
+                self.busy_until = 0.0
+        if (not self.jog_in_flight) and (not self.rapid_in_flight) and (self.jog_pending is not None):
+            pdx, pdy, _ = self.jog_pending
+            self.jog_pending = None
+            self._dispatch_live_jog(self.mpos[0] + pdx, self.mpos[1] + pdy)
+
+    def _wait_live_jog_idle(self, max_wait=1.2):
+        deadline = time.time() + max_wait
+        self.jog_pending = None
+        self.rapid_flush_at = 0.0
+        while (self.jog_in_flight or self.rapid_in_flight) and time.time() < deadline:
+            self._poll_jog_loop()
+            if self.jog_in_flight or self.rapid_in_flight:
+                time.sleep(0.01)
+        self.jog_in_flight = False
+        self.rapid_in_flight = False
 
     def sync_position_from_zund(self, timeout=0.45, log_sync=False):
         """Zund'den OA; (fiziksel) ve OC; (HP-GL) okuyup P0 ofsetini duserek self.mpos'u senkronlar."""
@@ -499,7 +611,7 @@ class Bridge(object):
 
     # ---- durum raporu
     def busy(self):
-        return (not self.drained()) or time.time() < self.busy_until
+        return self.jog_in_flight or self.rapid_in_flight or (not self.drained()) or time.time() < self.busy_until
 
     def status(self):
         st = self.state
@@ -559,11 +671,50 @@ class Bridge(object):
         return pts
 
     def do_move(self, target, arc, rapid, jog):
+        now = time.time()
         start = list(self.mpos)
+        if jog and arc is None:
+            # Jog sirasinda tablo sinirina dayaninca ALARM yerine sinira yumusak kirp
+            x0, y0, x1, y1 = self.bounds
+            target = [
+                max(x0, min(x1, target[0])),
+                max(y0, min(y1, target[1])),
+                target[2],
+            ]
+            # Canli Zund: ardisik PU'lari Zund birlestirip beklemesin diye PU + OA; kapali dongu kullan
+            if getattr(self.backend, "live", False) and (self.cfg.get("jog_flush_cmd") or "").strip():
+                dx = target[0] - start[0]
+                dy = target[1] - start[1]
+                if abs(dx) <= 1e-6 and abs(dy) <= 1e-6:
+                    return
+                max_step = float(self.cfg.get("jog_boost_max_step_mm", 35.0)) if self.feed > 4000.0 \
+                    else float(self.cfg.get("jog_max_step_mm", 10.0))
+                self._poll_jog_loop()
+                if self.jog_in_flight:
+                    if self.jog_pending is None:
+                        pdx, pdy = dx, dy
+                    else:
+                        pdx = self.jog_pending[0] + dx
+                        pdy = self.jog_pending[1] + dy
+                    mag = math.hypot(pdx, pdy)
+                    if mag > max_step and mag > 1e-6:
+                        scale = max_step / mag
+                        pdx *= scale
+                        pdy *= scale
+                    self.jog_pending = [pdx, pdy, max_step]
+                    self.last_jog_time = now
+                else:
+                    self._dispatch_live_jog(target[0], target[1])
+                return
+            # Kuru kip: tampon tasmasi olusmasin diye zaman tabanli on-yukleme siniri
+            max_lead = float(self.cfg.get("max_jog_lead_s", 0.11))
+            if max_lead > 0.0 and (self.jog_eta - now) > max_lead:
+                self.last_jog_time = now
+                return
         xy_pts = []
         if arc is not None:
             xy_pts = self.arc_points(start, target, arc["ij"], arc["r"], arc["cw"])
-        elif abs(target[0] - start[0]) > 1e-9 or abs(target[1] - start[1]) > 1e-9:
+        elif abs(target[0] - start[0]) > 1e-6 or abs(target[1] - start[1]) > 1e-6:
             xy_pts = [(target[0], target[1])]
         if not self.check_bounds(xy_pts):
             self.state = "Alarm"
@@ -582,17 +733,77 @@ class Bridge(object):
             length += math.hypot(x - px, y - py)
             px, py = x, y
         if xy_pts:
+            self.parked = False
             self.mpos[0], self.mpos[1] = xy_pts[-1]
+        if jog:
+            self.flush()
         if length > 0:
-            spd = self.cfg["rapid_speed_mm_s"] if (rapid or jog or self.feed <= 0) else \
-                min(self.feed / 60.0, self.cfg["max_speed_mm_s"])
-            spd = max(min(spd, self.cfg["max_speed_mm_s"]), 1.0)
-            self.busy_until = max(time.time(), self.busy_until) + length / spd + self.cfg["settle_ms"] / 1000.0
+            if jog:
+                jog_spd = float(self.cfg.get("jog_speed_mm_s", self.cfg["rapid_speed_mm_s"]))
+                jog_spd = max(min(jog_spd, self.cfg["max_speed_mm_s"]), 1.0)
+                self.jog_eta = max(now, self.jog_eta) + (length / jog_spd)
+                self.last_jog_time = now
+                self.jog_sync_at = 0.0
+                # Jog sirasinda settle_ms (250 ms) ekleme - takilma ve OA bloklamasini onle
+                self.busy_until = max(self.busy_until, self.jog_eta + 0.03)
+            else:
+                spd = self.cfg["rapid_speed_mm_s"] if (rapid or self.feed <= 0) else \
+                    min(self.feed / 60.0, self.cfg["max_speed_mm_s"])
+                spd = max(min(spd, self.cfg["max_speed_mm_s"]), 1.0)
+                self.busy_until = max(now, self.busy_until) + length / spd + self.cfg["settle_ms"] / 1000.0
+                # Tekil G0 (kamera hizalama vb.): 25 ms icinde kesim komutu (G1/PD) gelmezse OA; ile aninda yurut & varisi yakala
+                if rapid and (not down) and getattr(self.backend, "live", False) and (self.cfg.get("jog_flush_cmd") or "").strip():
+                    self.rapid_flush_at = now + 0.025
+                    self.rapid_reply_timeout = max(1.5, length / 60.0 + 1.2)
+                else:
+                    self.rapid_flush_at = 0.0
 
     # ---- G-code satiri
     def clean(self, s):
         s = re.sub(r"\([^)]*\)", "", s).split(";")[0]
         return s.upper().replace(" ", "").replace("\t", "")
+
+    def _execute_park(self, reason="G30"):
+        """Vakumu kapatip bicagi kaldirir ve Zund yerel park komutunu (PK;) veya park_mpos hareketini calistirir."""
+        self.flush()
+        self.pen_down = False
+        self.hp_pen = False
+        end_x = int(round(self.mpos[0] * self.scale))
+        end_y = int(round(self.mpos[1] * self.scale))
+        self.put("PU%d,%d;" % (end_x, end_y))
+        # PK; gelmeden ONCE vakumu mutlaka kapat (PK; sonrasi Zund HP-GL'yi duraklatir)
+        if self.vacuum:
+            for c in self.cfg.get("vacuum_off_cmds", []):
+                if c:
+                    self.put(c)
+            self.vacuum = False
+        park_cmd = (self.cfg.get("park_cmd") or "").strip()
+        if park_cmd:
+            for c in self.cfg.get("end_cmds", []):
+                if c:
+                    self.put(c)
+                    if c.strip().upper().replace(" ", "").startswith("SP0"):
+                        self.tool_engaged = False
+            self.log.log("BRIDGE", "%s -> Zund yerel park (%s)" % (reason, park_cmd))
+            self.put(park_cmd)
+            self.parked = True
+            self.last_pt = None
+            self.spindle = False
+            return
+        # park_cmd bossa eski davranis: park_mpos koordinatina PU ile git
+        park = self.cfg.get("park_mpos", [1400.0, None, None])
+        tgt = list(self.mpos)
+        if isinstance(park, (list, tuple)):
+            if len(park) > 0 and park[0] is not None:
+                tgt[0] = float(park[0])
+            if len(park) > 1 and park[1] is not None:
+                tgt[1] = float(park[1])
+        b = self.bounds
+        tgt[0] = max(b[0], min(b[2], tgt[0]))
+        tgt[1] = max(b[1], min(b[3], tgt[1]))
+        self.log.log("BRIDGE", "%s (PARK) -> X=%.1f Y=%.1f" % (reason, tgt[0], tgt[1]))
+        self.do_move(tgt, None, True, False)
+        self.flush()
 
     def exec_words(self, words, jog=False):
         f = 25.4 if self.inch else 1.0
@@ -659,35 +870,48 @@ class Bridge(object):
                     self.emit_pen(False)
             elif m == 8:
                 self.flush()
+                self.parked = False
                 self.vacuum = True
                 for c in self.cfg.get("vacuum_on_cmds", []):
                     if c:
                         self.put(c)
             elif m == 9:
                 self.flush()
+                was_vac = self.vacuum
                 self.vacuum = False
-                for c in self.cfg.get("vacuum_off_cmds", []):
-                    if c:
-                        self.put(c)
-            elif m in (2, 30):
-                self.flush()
-                # Son kesim noktasinda koordinatli PU gondererek Zund'un bicagi kesin kaldirmasini sagla
-                end_x = int(round(self.mpos[0] * self.scale))
-                end_y = int(round(self.mpos[1] * self.scale))
-                self.put("PU%d,%d;" % (end_x, end_y))
-                if self.vacuum:
+                # Park halindeyken vakum zaten kapandiysa Zund tamponuna gereksiz komut yigma
+                if not (self.parked and not was_vac):
                     for c in self.cfg.get("vacuum_off_cmds", []):
                         if c:
                             self.put(c)
-                    self.vacuum = False
-                for c in self.cfg["end_cmds"]:
-                    self.put(c)
-                    if c.strip().upper().replace(" ", "").startswith("SP0"):
-                        self.tool_engaged = False
-                self.hp_pen = False
-                self.last_pt = None
-                self.pen_down = False
-                self.spindle = False
+            elif m in (2, 30):
+                self.flush()
+                if self.parked:
+                    # G30 ile vakum kapatilip PK; zaten gonderildiyse tekrar komut yigma
+                    self.pen_down = False
+                    self.spindle = False
+                    self.hp_pen = False
+                    self.last_pt = None
+                elif self.cfg.get("park_on_end", True) and (self.cfg.get("park_cmd") or "").strip():
+                    self._execute_park(reason="M%d" % m)
+                else:
+                    # Son kesim noktasinda koordinatli PU gondererek Zund'un bicagi kesin kaldirmasini sagla
+                    end_x = int(round(self.mpos[0] * self.scale))
+                    end_y = int(round(self.mpos[1] * self.scale))
+                    self.put("PU%d,%d;" % (end_x, end_y))
+                    if self.vacuum:
+                        for c in self.cfg.get("vacuum_off_cmds", []):
+                            if c:
+                                self.put(c)
+                        self.vacuum = False
+                    for c in self.cfg["end_cmds"]:
+                        self.put(c)
+                        if c.strip().upper().replace(" ", "").startswith("SP0"):
+                            self.tool_engaged = False
+                    self.hp_pen = False
+                    self.last_pt = None
+                    self.pen_down = False
+                    self.spindle = False
             elif m in IGNORED_M:
                 pass
             else:
@@ -711,22 +935,7 @@ class Bridge(object):
                 self.g92[i] = self.mpos[i] - self.sys[self.cur_sys][i] - vals[a] * f
             return
         if park_cmd:
-            self.flush()
-            self.pen_down = False
-            self.emit_pen(False)
-            park = self.cfg.get("park_mpos", [1400.0, None, None])
-            tgt = list(self.mpos)
-            if isinstance(park, (list, tuple)):
-                if len(park) > 0 and park[0] is not None:
-                    tgt[0] = float(park[0])
-                if len(park) > 1 and park[1] is not None:
-                    tgt[1] = float(park[1])
-            b = self.bounds
-            tgt[0] = max(b[0], min(b[2], tgt[0]))
-            tgt[1] = max(b[1], min(b[3], tgt[1]))
-            self.log.log("BRIDGE", "G30 (PARK) -> X=%.1f Y=%.1f" % (tgt[0], tgt[1]))
-            self.do_move(tgt, None, True, False)
-            self.flush()
+            self._execute_park(reason="G30")
             return
         if not axes:
             return
@@ -801,9 +1010,16 @@ class Bridge(object):
             return
         try:
             if raw.startswith("$"):
+                if (not raw.upper().startswith("$J=")) and (self.jog_in_flight or self.rapid_in_flight):
+                    self._wait_live_jog_idle()
+                elif raw.upper().startswith("$J=") and self.rapid_in_flight:
+                    self._wait_live_jog_idle()
                 for r in self.handle_system(raw):
                     self.reply(r)
                 return
+            if self.jog_in_flight or self.rapid_in_flight:
+                self._wait_live_jog_idle()
+            self.rapid_flush_at = 0.0
             if self.state == "Alarm":
                 raise GErr(9)
             words = [(l, float(v)) for (l, v) in WORD.findall(self.clean(raw))]
@@ -836,7 +1052,7 @@ class Bridge(object):
                 self.state = "Idle"
         elif kind in ("reset", "jogcancel"):
             self.lines.clear()
-            self.drain_queue()
+            dropped = self.drain_queue()
             self.pts = []
             if kind == "reset":
                 if self.vacuum:
@@ -854,15 +1070,33 @@ class Bridge(object):
                 self.state = "Alarm" if al else "Idle"
                 self.front.send("\r\n" + self.cfg["grbl_banner"] + "\r\n")
             else:
+                now = time.time()
+                self.jog_pending = None
+                self.rapid_flush_at = 0.0
+                if dropped > 0:
+                    self.jog_in_flight = False
+                    self.rapid_in_flight = False
+                self.jog_eta = 0.0
                 self.busy_until = 0.0
+                self.last_jog_time = now
+                self.last_oa_time = now
+                for c in self.cfg.get("jog_cancel_cmds", []):
+                    if c:
+                        self.put(c)
+                # Eger canli jog OA; zaten ucustaysa o gercek konumu guncelleyecek; degilse 200 ms sonra senkronla
+                if not self.jog_in_flight:
+                    self.jog_sync_at = now + 0.20
 
     def drain_queue(self):
+        n = 0
         try:
             while True:
                 self.out_q.get_nowait()
                 self.out_q.task_done()
+                n += 1
         except queue.Empty:
             pass
+        return n
 
     # ---- ana dongu
     def serve(self, front, stop_event=None):
@@ -895,9 +1129,24 @@ class Bridge(object):
                 while self.lines and self.state != "Hold" and self.out_q.qsize() < self.cfg["max_queue"] and n < 20:
                     self.handle_line(self.lines.popleft())
                     n += 1
-                if not self.lines:
+                self._poll_jog_loop()
+                if (not self.lines) and (not self.jog_in_flight) and (not self.rapid_in_flight):
                     self.flush()
-                    if oa_interval > 0 and not self.busy() and (time.time() - self.last_oa_time) >= oa_interval:
+                    now = time.time()
+                    if self.rapid_flush_at > 0.0 and now >= self.rapid_flush_at:
+                        self.rapid_flush_at = 0.0
+                        flush_cmd = (self.cfg.get("jog_flush_cmd") or "").strip()
+                        if flush_cmd and getattr(self.backend, "live", False):
+                            self.backend.clear_rx()
+                            self.put(flush_cmd)
+                            self.rapid_in_flight = True
+                            self.rapid_sent_at = now
+                    elif self.jog_sync_at > 0.0 and now >= self.jog_sync_at and not self.busy():
+                        self.jog_sync_at = 0.0
+                        self.sync_position_from_zund(log_sync=False)
+                    elif (oa_interval > 0 and not self.busy()
+                          and (now - self.last_jog_time) >= 0.40
+                          and (now - self.last_oa_time) >= oa_interval):
                         self.sync_position_from_zund(log_sync=False)
         finally:
             self.client_connected = False
